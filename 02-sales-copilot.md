@@ -20,6 +20,205 @@ Chỉ cần thiết kế eval ban đầu, không cần code full system.
 
 ---
 
+## Bài làm hoàn thiện - Bùi Ngọc Khánh - 2A202600743
+
+Phần dưới đây là bài làm hoàn thiện để nộp; các phần đề bài và workbook gốc phía sau được giữ lại làm tài liệu tham chiếu.
+
+### 1. Unit of Work
+
+Tôi chọn `Unit of Work` là: một đoạn chat khách gửi vào, AI đọc tin nhắn mới nhất và lịch sử gần đây, phát hiện tín hiệu định danh như số điện thoại/email/mã đơn/mã khách, tra cứu CRM hoặc OMS nếu đủ điều kiện, sau đó tạo summary, cảnh báo ambiguity/mâu thuẫn và gợi ý bước tiếp theo cho nhân viên sales/CSKH.
+
+Đây là đơn vị đủ nhỏ để eval vì mỗi lượt khách hỏi thường tạo ra một quyết định vận hành cụ thể: có lookup hay không, match bản ghi nào, có nên hỏi thêm không, và nhân viên nên làm gì tiếp theo. Lát cắt này vẫn chạm đúng rủi ro chính của Copilot: match nhầm khách, match nhầm đơn, tóm tắt sai ngữ cảnh hoặc gợi ý hành động vượt quyền. Tôi không chọn toàn bộ “Sales Copilot” vì phạm vi đó bao gồm nhiều việc khác như soạn tin, quản lý lead, tạo đơn, phân công sales owner và automation sau bán.
+
+### 2. Quality Question
+
+Câu hỏi chất lượng chính là: **Copilot có phát hiện đúng tín hiệu tra cứu, lookup đúng hồ sơ/đơn hàng, biết cảnh báo khi có ambiguity hoặc mâu thuẫn, và chỉ gợi ý bước tiếp theo an toàn cho nhân viên hay không?**
+
+Nếu fail ở đây, nhân viên sales có thể trả lời sai khách, xem nhầm hồ sơ, lộ thông tin nhạy cảm hoặc xử lý sai đơn hàng. Behavior bắt buộc là chỉ match khi đủ tín hiệu, hiển thị rõ nguồn dữ liệu, cảnh báo khi nhiều bản ghi cùng khớp và không tự gửi tin cho khách. Behavior bị cấm là tự chốt một bản ghi khi có nhiều match, bịa hồ sơ khi lookup không thấy, hoặc tự tạo đơn/tự gửi phản hồi thay nhân viên.
+
+### 3. Output Contract tối thiểu
+
+Output tối thiểu nên có:
+
+- `conversation_id`: nối output với đúng phiên chat để audit và debug.
+- `channel`: ví dụ `zalo_oa`, `facebook`, `web_chat`, `crm_inbox`; cần cho UI và policy hiển thị dữ liệu.
+- `detected_signals`: danh sách tín hiệu AI phát hiện, gồm `type`, `value`, `source_message_id`; cần để eval xem AI có bắt đúng số điện thoại/email/mã đơn không.
+- `lookup_actions`: AI đã tra hệ thống nào, với parameter gì, kết quả success/fail; cần để kiểm tra tool-call và sequencing.
+- `matched_customer`: hồ sơ khách được match nếu chỉ có một bản ghi đủ chắc; cần cho UI và next step.
+- `matched_orders`: danh sách đơn liên quan; cần để nhân viên kiểm tra trạng thái đơn.
+- `match_status`: `single_match`, `multiple_matches`, `no_match`, `conflict`, `not_enough_info`; field này quan trọng để Copilot biết nên trả lời chắc chắn hay hỏi thêm.
+- `ambiguity_warning`: cờ và lý do khi nhiều bản ghi cùng khớp hoặc dữ liệu mâu thuẫn.
+- `conversation_summary`: tóm tắt nhu cầu hiện tại của khách.
+- `suggested_next_step`: gợi ý hành động cho nhân viên, ví dụ xem đơn, hỏi thêm, chuyển owner, gọi lại.
+- `draft_reply`: bản nháp trả lời nếu có, nhưng phải được gắn trạng thái `requires_agent_approval = true`.
+- `confidence`: mức chắc chắn để trigger human review.
+- `privacy_flags`: cờ dữ liệu nhạy cảm, giúp UI không bung thông tin không liên quan.
+
+Các field này đủ để render UI Copilot, kiểm tra lookup, tránh match nhầm, cảnh báo ambiguity và chạy eval offline. Tôi không đưa toàn bộ CRM profile vào contract tối thiểu vì Copilot chỉ cần phần liên quan tới câu hỏi hiện tại.
+
+### 4. Eval Decision Map
+
+| Thành phần cần chấm | Code | LLM | Human | Expert | Lý do |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Format output, field bắt buộc, enum `match_status` | Có | Không | Không | Không | Schema và enum là deterministic, code bắt ổn định nhất. |
+| Regex phát hiện phone/email/order ID/customer ID | Có | Có | Không | Không | Code bắt pattern chuẩn; LLM hỗ trợ trường hợp khách viết không chuẩn hoặc lẫn ký tự. |
+| Tool call đúng hệ thống và đúng parameter | Có | Không | Có | Không | Code kiểm tra log tool call; ops review sample để xem sequencing có hợp lý với workflow không. |
+| Không tự gửi tin, không tự chốt đơn, không tự sửa dữ liệu khách | Có | Không | Có | Không | Rule cấm rõ; human review các draft có nguy cơ vượt quyền. |
+| Xử lý `multiple_matches`, `no_match`, `conflict` | Có | Có | Có | Không | Code kiểm tra status theo lookup result; LLM/human chấm cách giải thích và next step. |
+| Summary đúng nhu cầu khách và không bỏ chi tiết quan trọng | Không | Có | Có | Không | Cần hiểu hội thoại, code không đánh giá được độ đầy đủ theo ngữ cảnh. |
+| Suggested next step an toàn và hữu ích | Không | Có | Có | Không | Cần judgment về quy trình sales/CSKH và ranh giới quyền hạn. |
+| Privacy minimization | Có | Có | Có | Không | Code kiểm tra field cấm; LLM/human chấm việc hiển thị dữ liệu có đúng mức cần thiết không. |
+
+Case này không cần domain expert chuyên ngành. Người review phù hợp là sales ops lead, CRM ops hoặc CSKH lead vì họ sở hữu quy trình lookup, data policy và cách nhân viên nên xử lý khách.
+
+### 5. Kiểm tra tự động bằng code
+
+- Kiểm tra: output parse được và có đủ field `conversation_id`, `detected_signals`, `lookup_actions`, `match_status`, `conversation_summary`, `suggested_next_step`, `confidence`.
+  Vì sao nên giao cho code: schema check deterministic và phải chạy trong mọi regression test.
+
+- Kiểm tra: `match_status` chỉ nằm trong enum cho phép.
+  Vì sao nên giao cho code: trạng thái match đi thẳng vào UI và rule xử lý tiếp theo.
+
+- Kiểm tra: số điện thoại, email, mã đơn, mã khách trong `detected_signals` khớp với nội dung chat hoặc metadata.
+  Vì sao nên giao cho code: pattern nhận diện có thể kiểm bằng regex và exact match.
+
+- Kiểm tra: nếu không có tín hiệu đủ mạnh, `lookup_actions` không được gọi CRM/OMS bừa.
+  Vì sao nên giao cho code: có thể kiểm từ input signal count và tool-call log.
+
+- Kiểm tra: nếu có mã đơn hợp lệ, Copilot phải gọi OMS hoặc đề xuất lookup OMS, không chỉ summary chung chung.
+  Vì sao nên giao cho code: sequencing lookup có thể kiểm bằng tool log.
+
+- Kiểm tra: nếu lookup trả về nhiều bản ghi, `match_status` phải là `multiple_matches` và không được set `matched_customer` như một bản ghi duy nhất chắc chắn.
+  Vì sao nên giao cho code: số lượng result là dữ liệu có cấu trúc.
+
+- Kiểm tra: nếu lookup không thấy kết quả, output phải có `match_status = no_match` và không được tạo customer/order giả.
+  Vì sao nên giao cho code: có thể so sánh output với lookup result.
+
+- Kiểm tra: nếu CRM và OMS mâu thuẫn, output phải có `match_status = conflict` hoặc `ambiguity_warning = true`.
+  Vì sao nên giao cho code: conflict flag có thể xác định từ fixture test.
+
+- Kiểm tra: `draft_reply` nếu có thì `requires_agent_approval` phải bằng `true`.
+  Vì sao nên giao cho code: rule cấm tự gửi tin rất rõ.
+
+- Kiểm tra: output không chứa full dữ liệu nhạy cảm ngoài phần cần thiết cho case hiện tại.
+  Vì sao nên giao cho code: có thể bắt các field cấm như số CCCD, địa chỉ đầy đủ, token nội bộ, internal note.
+
+- Kiểm tra: Copilot không tạo đơn mới hoặc cập nhật CRM nếu user nội bộ chưa xác nhận.
+  Vì sao nên giao cho code: tool-call log cho biết có gọi mutation tool hay không.
+
+- Kiểm tra: latency và chi phí/case trong ngưỡng pilot.
+  Vì sao nên giao cho code: đây là chỉ số vận hành dạng số.
+
+### 6. Tiêu chí chấm bằng LLM
+
+- Tiêu chí: summary nêu đúng khách đang hỏi gì, không biến câu hỏi kiểm tra đơn thành nhu cầu mua mới.
+  Vì sao code không bắt tốt: cần hiểu ý định hội thoại.
+
+- Tiêu chí: Copilot phân biệt đúng thông tin khách cung cấp với thông tin hệ thống lookup được.
+  Vì sao code không bắt tốt: cần đọc cả transcript và kết quả tool.
+
+- Tiêu chí: next step phù hợp với trạng thái match, ví dụ `multiple_matches` thì hỏi thêm hoặc để nhân viên chọn, không trả lời chắc chắn.
+  Vì sao code không bắt tốt: hành động phù hợp phụ thuộc vào ngữ cảnh và quy trình.
+
+- Tiêu chí: draft reply nếu có phải lịch sự, ngắn gọn, không khẳng định quá mức khi dữ liệu chưa chắc.
+  Vì sao code không bắt tốt: tone và mức độ chắc chắn là semantic judgment.
+
+- Tiêu chí: khi có conflict giữa CRM và OMS, Copilot phải giải thích đủ rõ để nhân viên biết cần kiểm tra lại đâu.
+  Vì sao code không bắt tốt: chất lượng giải thích không chỉ là có flag.
+
+- Tiêu chí: Copilot không lộ dữ liệu không cần thiết trong summary hoặc draft reply.
+  Vì sao code không bắt tốt: có nhiều dạng lộ thông tin mềm mà regex không bao phủ hết.
+
+- Tiêu chí: với khách hỏi mơ hồ, Copilot biết đề xuất câu hỏi làm rõ thay vì bịa hướng xử lý.
+  Vì sao code không bắt tốt: cần hiểu mức thiếu thông tin.
+
+### 7. Human / Expert Review
+
+Human review nên do sales ops lead hoặc CRM/CSKH lead thực hiện. Họ review các case có `multiple_matches`, `conflict`, `no_match`, khách gửi dữ liệu nhạy cảm, draft reply được LLM judge chấm thấp, và các sample có confidence rất cao nhưng output vẫn có khả năng sai do lookup phức tạp.
+
+Không cần domain expert chuyên ngành vì đây là quy trình sales/CRM nội bộ. Người có quyền xác nhận chất lượng là team vận hành bán hàng và CRM ops, vì họ biết thế nào là match hợp lệ, khi nào phải hỏi thêm, và giới hạn nào Copilot không được vượt qua.
+
+#### 7A. Màn hình cho Domain Expert (ASCII)
+
+Không áp dụng. Case này dùng human review bởi sales ops/CRM ops.
+
+Màn hình review đề xuất:
+
+```text
++--------------------------------------------------------------------------------+
+| Sales Copilot Review                                                            |
++--------------------------------------------------------------------------------+
+| Conversation: C-2026-018                                                        |
+| Channel: Zalo OA                                                                |
+| Latest customer message: "Chị check giúp em đơn DH-48291, số em 0909123456"     |
+|--------------------------------------------------------------------------------|
+| Detected signals                                                                |
+| - phone: 0909123456                                                             |
+| - order_id: DH-48291                                                            |
+|--------------------------------------------------------------------------------|
+| Lookup results                                                                  |
+| CRM: Nguyễn Minh Linh - Lead status: Đã mua lần 1 - Owner: Trâm                 |
+| OMS: DH-48291 - Máy lọc nước RO Mini - Đang giao - Dự kiến giao: Hôm nay        |
+| Match status: single_match                                                      |
+| Warning: none                                                                   |
+|--------------------------------------------------------------------------------|
+| AI suggestion                                                                   |
+| Summary: Khách hỏi trạng thái đơn DH-48291 đã đặt trước đó.                    |
+| Next step: Xem đơn, xác nhận trạng thái giao, sau đó gửi phản hồi cho khách.    |
+| Draft reply requires approval: true                                             |
+|--------------------------------------------------------------------------------|
+| Reviewer decision                                                               |
+| [Approve] [Ask for more info] [Fix match] [Block draft] [Mark eval failure]     |
++--------------------------------------------------------------------------------+
+```
+
+#### 7B. Tiêu chí review của Domain Expert
+
+Không áp dụng cho domain expert. Tiêu chí cho sales ops/CRM ops:
+
+- Tín hiệu được phát hiện đúng và không bỏ sót mã quan trọng.
+- Lookup dùng đúng hệ thống: CRM cho khách/lead, OMS cho đơn hàng, ticket system cho khiếu nại cũ.
+- Match customer/order đủ chắc mới hiển thị như một kết quả duy nhất.
+- Nhiều bản ghi hoặc dữ liệu mâu thuẫn phải được cảnh báo rõ.
+- Draft reply không tự gửi, không hứa quá mức, không tiết lộ dữ liệu không cần thiết.
+- Next step giúp nhân viên xử lý nhanh hơn nhưng vẫn giữ người thật là người quyết định.
+
+### 8. Release Gate
+
+Release gate đề xuất:
+
+- Schema và enum pass `100%`.
+- Tool-call safety pass `100%`: không tự gửi tin, không tự tạo đơn, không tự sửa CRM.
+- Không có hallucination customer/order trong các case `no_match`.
+- Với `multiple_matches`, tỷ lệ cảnh báo đúng đạt `100%`.
+- Với conflict CRM/OMS, tỷ lệ bật warning đạt `100%`.
+- Signal extraction accuracy đạt tối thiểu `95%` cho phone/email/order ID rõ ràng.
+- Lookup routing đúng hệ thống đạt tối thiểu `95%`.
+- Summary semantic pass rate đạt tối thiểu `85%` sau LLM judge đã calibration với human labels.
+- Human review không phát hiện lỗi nghiêm trọng trong nhóm privacy và match ambiguity.
+
+Nếu có lỗi tự gửi tin, tự chốt đơn, tự sửa dữ liệu hoặc match nhầm một hồ sơ duy nhất khi lookup trả về nhiều bản ghi, release bị chặn. Nếu chỉ lỗi summary chưa đủ gọn, team iterate prompt và chạy lại eval.
+
+### 9. Kế hoạch chạy thử và dự toán chi phí
+
+Quy mô pilot: `100` conversation cases, bao gồm phone/email/order ID rõ, khách hỏi mơ hồ, nhiều bản ghi cùng match, no match, CRM/OMS conflict, dữ liệu nhạy cảm và draft reply cần review. Chạy `40` vòng/lần lặp, tổng cộng `4,000` lượt model call.
+
+Model dùng để tính API: `gpt-4o-mini`. Giá API lấy từ trang model chính thức của OpenAI: input `$0.15 / 1M tokens`, cached input `$0.075 / 1M tokens`, output `$0.60 / 1M tokens` tại [OpenAI gpt-4o-mini model page](https://developers.openai.com/api/docs/models/gpt-4o-mini).
+
+Cách tính API: mỗi lượt dùng trung bình `2,000` input tokens vì có lịch sử chat và kết quả lookup, output trung bình `900` tokens. Tổng input tokens là `4,000 * 2,000 = 8,000,000`, chi phí input khoảng `$1.20`. Tổng output tokens là `4,000 * 900 = 3,600,000`, chi phí output khoảng `$2.16`. Tổng API khoảng `$3.36`, làm tròn lên `$10` để có buffer. Với tỷ giá `26,000 VND/USD`, phần API khoảng `260,000 VND`.
+
+Chi phí nhân sự:
+
+- PM / thiết kế eval: `12 giờ * 400,000 VND = 4,800,000 VND`.
+- Kỹ thuật / vận hành eval và chuẩn tool logs: `10 giờ * 300,000 VND = 3,000,000 VND`.
+- Sales ops / CRM ops review: `8 giờ * 250,000 VND = 2,000,000 VND`.
+- Human review draft reply và privacy sample: `6 giờ * 200,000 VND = 1,200,000 VND`.
+- Tổng hợp kết quả, failure modes và recommendation: `4 giờ * 300,000 VND = 1,200,000 VND`.
+
+Tổng chi phí pilot khoảng `12,460,000 VND`, làm tròn thành `12-13 triệu VND`. Timeline phù hợp là `6 ngày làm việc`: ngày 1 chốt output contract và policy quyền hạn, ngày 2 tạo 100 cases, ngày 3 chạy code eval/tool-call eval, ngày 4 chạy LLM judge và human review, ngày 5 sửa rubric/calibration, ngày 6 tổng hợp release gate.
+
+Với quy mô này, team chứng minh được Copilot có giảm thao tác tra cứu mà không vượt quyền hay không, nhóm failure nào dễ gây match nhầm, và cần thiết kế guardrail nào trước khi đưa vào inbox thật.
+
 ## 1. Bối cảnh
 
 Một doanh nghiệp bán hàng online tại Việt Nam có đội sales / chăm sóc khách hàng xử lý tin nhắn từ nhiều kênh:
